@@ -80,6 +80,7 @@
         <span class="hint-dot"></span>
         يدعم Excel وCSV ويتم تحديث جميع المؤشرات والرسوم تلقائياً
       </div>
+      <div class="toolbar-hint" style="flex-wrap:wrap;gap:8px"><span id="cloudSyncStatus" role="status">المزامنة: جارٍ الاتصال…</span> <button id="cloudBackupDownload" type="button" style="font:inherit;border:1px solid #c4ad80;background:transparent;color:inherit;border-radius:8px;padding:4px 8px;cursor:pointer">نسخة احتياطية قبل الربط</button></div>
     </section>
 
     <main>
@@ -206,6 +207,7 @@
         <img src="QQ.PNG" alt="Q Options" class="manual-logo">
         <h2>إدخال الصفقات</h2>
         <div id="manualWeekRange" class="manual-week-range"></div>
+        <div id="manualCloudSyncStatus" role="status" style="font-size:12px;text-align:center;padding:4px">المزامنة: جارٍ الاتصال…</div>
       </header>
 
       <form id="manualTradeForm" class="manual-trade-form">
@@ -262,6 +264,6 @@
   <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
   <script src="https://www.gstatic.com/firebasejs/12.18.0/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/12.18.0/firebase-database-compat.js"></script>
-  <script src="Script.js?v=REPORT-7-FLAT-STATUS-1"></script>
+  <script src="Script.js?v=FIREBASE-2026-SYNC-1"></script>
 </body>
 </html>

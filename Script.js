@@ -14,102 +14,208 @@ const MANUAL_DRAFTS_KEY = 'qOptionsManualDraftsByWeekV1';
 const REPORT_CHECKPOINTS_KEY = 'qOptionsReportCheckpointsV1';
 const MANUAL_PAGE_OPEN_KEY = 'qOptionsManualPageOpenV1';
 const FIREBASE_CONFIG = {
-  apiKey:'AIzaSyBxX734w0Az7nww2TyfQ2TNwM6Sk0U8pcU',
-  authDomain:'q-options.firebaseapp.com',
-  projectId:'q-options',
-  storageBucket:'q-options.firebasestorage.app',
-  messagingSenderId:'924540887366',
-  appId:'1:924540887366:web:95ce2e8815a95f16e44547',
-  databaseURL:'https://q-options-default-rtdb.europe-west1.firebasedatabase.app'
+  apiKey:'AIzaSyAl8kINnBU9-BiI_F3hcGgGmqLmAHWGecs',
+  authDomain:'q-options-2026.firebaseapp.com',
+  projectId:'q-options-2026',
+  storageBucket:'q-options-2026.firebasestorage.app',
+  messagingSenderId:'654345473672',
+  appId:'1:654345473672:web:3393e6891b4c34004a193d',
+  databaseURL:'https://q-options-2026-default-rtdb.europe-west1.firebasedatabase.app'
 };
 const CLOUD_ROOT_PATH='qOptionsSharedV1';
-let cloudRootRef=null;
-let cloudReady=false;
-let applyingCloudState=false;
-let cloudSaveTimer=null;
+const CLOUD_QUEUE_KEY='qOptions2026PendingChangesV1';
+const CLOUD_BACKUP_KEY='qOptions2026BeforeMigrationV1';
+let cloudRootRef=null, cloudReady=false, cloudStarted=false, cloudConnected=false;
+let applyingCloudState=false, cloudSending=false, cloudRetryTimer=null;
+let cloudRemoteState=null, cloudLocalBaseline=null;
+let cloudQueue=[];
+try{cloudQueue=JSON.parse(localStorage.getItem(CLOUD_QUEUE_KEY)||'[]')||[]}catch(_e){}
+if(!Array.isArray(cloudQueue))cloudQueue=[];
 
 function writeManualWeeks(weeks,{sync=true}={}){
   if(sync && !applyingCloudState) createReportCheckpoint();
   localStorage.setItem(MANUAL_WEEKS_KEY,JSON.stringify(weeks||{}));
   if(sync) scheduleCloudSave();
 }
-
 function writeExcelRanges(ranges,{sync=true}={}){
   if(sync && !applyingCloudState) createReportCheckpoint();
   localStorage.setItem(EXCEL_RANGES_KEY,JSON.stringify(ranges||{}));
   if(sync) scheduleCloudSave();
 }
-
 function sharedCloudPayload(){
-  return {initialized:true,manualWeeks:readManualWeeks(),excelRanges:readExcelRanges(),checkpoints:readReportCheckpoints(),updatedAt:Date.now()};
+  return {initialized:true,manualWeeks:readManualWeeks(),excelRanges:readExcelRanges(),checkpoints:readReportCheckpoints()};
 }
-
+// Firebase removes null-valued fields; compare equivalent stored rows consistently.
+function cloudComparable(value){
+  if(Array.isArray(value))return value.map(cloudComparable);
+  if(value && typeof value==='object')return Object.fromEntries(Object.keys(value).sort().filter(k=>value[k]!=null).map(k=>[k,cloudComparable(value[k])]));
+  return value;
+}
+function cloudEqual(a,b){return JSON.stringify(cloudComparable(a))===JSON.stringify(cloudComparable(b))}
+function cloudRows(list){return Array.isArray(list)?list.filter(t=>t && typeof t==='object'):Object.values(list||{}).filter(t=>t && typeof t==='object')}
+function cloudBuckets(list){
+  const result=new Map();
+  cloudRows(list).forEach(t=>{const sig=tradeStorageSignature(t);if(!result.has(sig))result.set(sig,[]);result.get(sig).push(t)});
+  return result;
+}
+function cloudDiff(before,after){
+  const changes=[];
+  for(const field of ['manualWeeks','excelRanges']){
+    const oldStore=before?.[field]||{},newStore=after?.[field]||{};
+    for(const week of new Set([...Object.keys(oldStore),...Object.keys(newStore)])){
+      const oldRows=cloudBuckets(oldStore[week]),newRows=cloudBuckets(newStore[week]);
+      for(const sig of new Set([...oldRows.keys(),...newRows.keys()])){
+        const oldList=oldRows.get(sig)||[],newList=newRows.get(sig)||[];
+        if(!cloudEqual(oldList,newList))changes.push({field,week,sig,rows:newList});
+      }
+    }
+  }
+  return changes;
+}
+function mergeCloudCheckpoints(a,b){
+  const byId=new Map();
+  [...cloudRows(a),...cloudRows(b)].forEach(cp=>{if(cp.id)byId.set(cp.id,cp)});
+  return [...byId.values()].sort((x,y)=>(y.createdAt||0)-(x.createdAt||0)).slice(0,40);
+}
+function applyCloudBatch(state,batch){
+  const result={...state,initialized:true,manualWeeks:{...(state?.manualWeeks||{})},excelRanges:{...(state?.excelRanges||{})}};
+  for(const change of batch.changes||[]){
+    if(!['manualWeeks','excelRanges'].includes(change.field))continue;
+    const group=result[change.field];
+    const rows=cloudRows(group[change.week]);
+    const first=rows.findIndex(t=>tradeStorageSignature(t)===change.sig);
+    const remaining=rows.filter(t=>tradeStorageSignature(t)!==change.sig);
+    remaining.splice(first<0?remaining.length:first,0,...cloudRows(change.rows));
+    if(remaining.length)group[change.week]=remaining;else delete group[change.week];
+  }
+  result.checkpoints=mergeCloudCheckpoints(state?.checkpoints,batch.checkpoints);
+  return result;
+}
+function cloudStatus(message){
+  for(const id of ['cloudSyncStatus','manualCloudSyncStatus']){const el=$(id);if(el)el.textContent=message;}
+}
+function updateCloudStatus(){
+  if(!cloudReady)cloudStatus('المزامنة: جارٍ الاتصال…');
+  else if(!cloudConnected)cloudStatus(cloudQueue.length?'غير متصل — تغييرات محفوظة على هذا الجهاز بانتظار المزامنة':'غير متصل — عرض النسخة المحلية');
+  else if(cloudQueue.length)cloudStatus('جارٍ مزامنة التغييرات…');
+  else cloudStatus('✓ متصل — تمت المزامنة مع السحابة');
+}
+function persistCloudQueue(){
+  try{localStorage.setItem(CLOUD_QUEUE_KEY,JSON.stringify(cloudQueue));return true}
+  catch(err){console.error(err);cloudStatus('تنبيه: تعذر حفظ قائمة المزامنة محليًا');return false}
+}
 function scheduleCloudSave(){
-  if(!cloudReady || applyingCloudState || !cloudRootRef) return;
-  clearTimeout(cloudSaveTimer);
-  cloudSaveTimer=setTimeout(()=>{
-    cloudRootRef.update(sharedCloudPayload()).catch(err=>{
-      console.error('Firebase save failed',err);
-      showToast('تعذر مزامنة الصفقات؛ تحقق من الاتصال');
-    });
-  },120);
+  if(!cloudStarted || applyingCloudState)return;
+  const next=sharedCloudPayload();
+  const changes=cloudDiff(cloudLocalBaseline||next,next);
+  cloudLocalBaseline=next;
+  if(!changes.length)return;
+  const id=(globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`).replace(/[^a-zA-Z0-9-]/g,'');
+  cloudQueue.push({id,changes,checkpoints:next.checkpoints});
+  persistCloudQueue();updateCloudStatus();flushCloudQueue();
 }
-
 function mergeStoredRanges(first,second){
   const result={};
   [first,second].forEach(store=>{
     Object.entries(store||{}).forEach(([key,list])=>{
-      if(!Array.isArray(list)) return;
-      result[key]=mergeTradesWithoutDuplicates(result[key]||[],list);
+      result[key]=mergeTradesWithoutDuplicates(result[key]||[],cloudRows(list));
     });
   });
   return result;
 }
-
 function applyCloudStores(data){
+  const beforeEdit=manualEditIndex>=0?manualTrades[manualEditIndex]:null;
   applyingCloudState=true;
-  writeManualWeeks(data?.manualWeeks||{},{sync:false});
-  writeExcelRanges(data?.excelRanges||{},{sync:false});
-  if(Array.isArray(data?.checkpoints)) localStorage.setItem(REPORT_CHECKPOINTS_KEY,JSON.stringify(data.checkpoints));
-  applyingCloudState=false;
+  try{
+    const clean=store=>Object.fromEntries(Object.entries(store||{}).map(([k,v])=>[k,cloudRows(v)]).filter(([,v])=>v.length));
+    writeManualWeeks(clean(data?.manualWeeks),{sync:false});
+    writeExcelRanges(clean(data?.excelRanges),{sync:false});
+    localStorage.setItem(REPORT_CHECKPOINTS_KEY,JSON.stringify(cloudRows(data?.checkpoints)));
+    cloudLocalBaseline=sharedCloudPayload();
+  }finally{applyingCloudState=false;}
   activeManualWeekKey=selectedWeekKey();
   manualTrades=readManualWeeks()[activeManualWeekKey]||[];
+  if(beforeEdit){
+    const index=manualTrades.findIndex(t=>cloudEqual(t,beforeEdit));
+    if(index>=0){manualEditIndex=index;saveManualDraft();}
+    else{resetManualEditor();showToast('تغيرت الصفقة على جهاز آخر؛ افتحيها مجددًا للتعديل');}
+  }
   trades=storedTradesForSelectedRange().map(t=>({...t}));
   importedWorkbookActive=trades.length>0;
-  renderManualTrades();
-  render();
+  renderManualTrades();render();
+  if($('previewModal') && !$('previewModal').hidden)showLivePreview();
 }
-
+function displayCloudState(){
+  if(!cloudRemoteState)return;
+  let view=cloudRemoteState;
+  for(const batch of cloudQueue){if(!view.appliedChanges?.[batch.id])view=applyCloudBatch(view,batch)}
+  applyCloudStores(view);
+}
+function flushCloudQueue(){
+  if(!cloudReady || !cloudConnected || cloudSending || !cloudQueue.length)return;
+  const batch=cloudQueue[0];cloudSending=true;clearTimeout(cloudRetryTimer);
+  cloudRootRef.transaction(current=>{
+    const base=current||{};
+    if(base.appliedChanges?.[batch.id])return base;
+    const updated=applyCloudBatch(base,batch);
+    const receipts={...(base.appliedChanges||{}),[batch.id]:Date.now()};
+    // Bounded replay receipts for interrupted sessions.
+    updated.appliedChanges=Object.fromEntries(Object.entries(receipts).sort((a,b)=>b[1]-a[1]).slice(0,1000));
+    updated.updatedAt=Date.now();return updated;
+  },undefined,false).then(result=>{
+    if(!result.committed)throw new Error('Cloud transaction not committed');
+    cloudQueue=cloudQueue.filter(item=>item.id!==batch.id);persistCloudQueue();
+    cloudRemoteState=result.snapshot.val();displayCloudState();
+    cloudSending=false;updateCloudStatus();flushCloudQueue();
+  }).catch(err=>{
+    cloudSending=false;console.error('Firebase save failed',err);
+    cloudStatus('تعذرت المزامنة — التغييرات محفوظة محليًا وستتم إعادة المحاولة');
+    clearTimeout(cloudRetryTimer);cloudRetryTimer=setTimeout(flushCloudQueue,5000);
+  });
+}
+function downloadCloudBackup(){
+  let saved=null;try{saved=localStorage.getItem(CLOUD_BACKUP_KEY)}catch(_e){}
+  if(!saved){showToast('لا توجد نسخة قديمة محفوظة على هذا الجهاز');return}
+  const url=URL.createObjectURL(new Blob([saved],{type:'application/json'}));
+  const a=document.createElement('a');a.href=url;a.download='Q-Options-before-firebase-2026.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
 async function initSharedCloud(){
+  if(cloudStarted)return;
+  cloudStarted=true;cloudLocalBaseline=sharedCloudPayload();
+  const initialLocal=cloudLocalBaseline;
   try{
-    if(!window.firebase) throw new Error('Firebase SDK unavailable');
-    if(!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
-    cloudRootRef=firebase.database().ref(CLOUD_ROOT_PATH);
-    const firstSnapshot=await cloudRootRef.once('value');
-    const remote=firstSnapshot.val()||{};
-    // أول جهاز فقط ينقل التخزين المحلي القديم إلى السحابة. بعد تهيئة
-    // القاعدة تصبح السحابة هي المرجع، حتى لا يعيد جهاز قديم صفقات محذوفة.
-    const initialState=remote.initialized ? remote : {
-      initialized:true,
-      manualWeeks:mergeStoredRanges(remote.manualWeeks,readManualWeeks()),
-      excelRanges:mergeStoredRanges(remote.excelRanges,readExcelRanges()),
-      updatedAt:Date.now()
+    if(!localStorage.getItem(CLOUD_BACKUP_KEY))localStorage.setItem(CLOUD_BACKUP_KEY,JSON.stringify({...initialLocal,savedAt:Date.now()}));
+  }catch(err){console.warn('Could not save migration backup',err);showToast('تعذر إنشاء النسخة الاحتياطية المحلية')}
+  $('cloudBackupDownload')?.addEventListener('click',downloadCloudBackup);
+  try{
+    if(!window.firebase)throw new Error('Firebase SDK unavailable');
+    const app=firebase.apps.find(a=>a.name==='qOptions2026')||firebase.initializeApp(FIREBASE_CONFIG,'qOptions2026');
+    const database=app.database();cloudRootRef=database.ref(CLOUD_ROOT_PATH);
+    database.ref('.info/connected').on('value',snapshot=>{cloudConnected=snapshot.val()===true;updateCloudStatus();flushCloudQueue()});
+    const initialize=async()=>{
+      try{
+        const first=await cloudRootRef.once('value');
+        if(first.val()?.initialized){cloudRemoteState=first.val();}
+        else{
+          // Atomic first-device migration; never overwrite an already initialized database.
+          const result=await cloudRootRef.transaction(current=>{
+            const remote=current||{};if(remote.initialized)return remote;
+            return {...remote,initialized:true,manualWeeks:mergeStoredRanges(remote.manualWeeks,initialLocal.manualWeeks),excelRanges:mergeStoredRanges(remote.excelRanges,initialLocal.excelRanges),checkpoints:mergeCloudCheckpoints(remote.checkpoints,initialLocal.checkpoints),updatedAt:Date.now()};
+          },undefined,false);
+          if(!result.committed)throw new Error('Cloud initialization not committed');
+          cloudRemoteState=result.snapshot.val();
+        }
+        cloudReady=true;displayCloudState();updateCloudStatus();
+        cloudRootRef.on('value',snapshot=>{
+          const data=snapshot.val();
+          if(!data?.initialized){cloudStatus('تنبيه: قاعدة البيانات غير مهيأة؛ احتفظي بالنسخة المحلية');return;}
+          cloudRemoteState=data;displayCloudState();updateCloudStatus();
+        },err=>{console.error('Firebase listen failed',err);cloudStatus('المزامنة السحابية غير متاحة — تحققي من الصلاحيات')});
+        flushCloudQueue();showToast('تم الاتصال بقاعدة الصفقات المشتركة');
+      }catch(err){console.error('Firebase initialization failed',err);cloudStatus('تعذر الاتصال — البيانات المحلية محفوظة؛ إعادة المحاولة…');setTimeout(initialize,5000);}
     };
-    applyCloudStores(initialState);
-    if(!remote.initialized) await cloudRootRef.set(initialState);
-    cloudReady=true;
-    cloudRootRef.on('value',snapshot=>{
-      const data=snapshot.val();
-      if(data) applyCloudStores(data);
-    },err=>{
-      console.error('Firebase listen failed',err);
-      showToast('المزامنة السحابية غير متاحة');
-    });
-    showToast('تمت مزامنة الصفقات بين جميع الأجهزة');
-  }catch(err){
-    console.error('Firebase initialization failed',err);
-    showToast('تعذر الاتصال بقاعدة الصفقات المشتركة');
-  }
+    await initialize();
+  }catch(err){console.error('Firebase SDK initialization failed',err);cloudStatus('تعذر تشغيل المزامنة — أعيدي تحميل الصفحة');}
 }
 
 function readReportCheckpoints(){
