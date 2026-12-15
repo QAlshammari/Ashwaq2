@@ -34,7 +34,17 @@ let cloudRootRef=null, cloudReady=false, cloudStarted=false, cloudConnected=fals
 let applyingCloudState=false, cloudSending=false, cloudRetryTimer=null;
 let cloudRemoteState=null, cloudLocalBaseline=null;
 let migrationBackupText=null, cloudLastError='', cloudConnectionTimer=null;
-function putLocalIfChanged(key,value){const json=JSON.stringify(value);if(localStorage.getItem(key)!==json)localStorage.setItem(key,json);}
+// Cloud data is authoritative. Browser storage is only an optional cache.
+let ledgerMemoryJSON=null,localCacheFull=false,queueDurable=true;
+let queuePersistChain=Promise.resolve();
+function putLocalIfChanged(key,value){
+  const json=JSON.stringify(value);
+  if(key===MANUAL_WEEKS_KEY)ledgerMemoryJSON=json;
+  try{if(localStorage.getItem(key)!==json)localStorage.setItem(key,json);if(key===MANUAL_WEEKS_KEY)localCacheFull=false;return true;}
+  catch(err){if(key===MANUAL_WEEKS_KEY)localCacheFull=true;console.warn('Optional cache unavailable',err);return false;}
+}
+function migratedLocally(){try{return localStorage.getItem(UNIFIED_READY_KEY)==='1'}catch(_e){return false;}}
+function canEditLedger(){return cloudReady;}
 function backupDB(mode,action){return new Promise((resolve,reject)=>{
   const req=indexedDB.open('QOptionsMigrationBackups',1);
   req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('backups'))req.result.createObjectStore('backups');};
@@ -110,13 +120,22 @@ function cloudStatus(message){
 }
 function updateCloudStatus(){
   if(!cloudReady)cloudStatus(cloudLastError||'المزامنة: جارٍ الاتصال…');
-  else if(!cloudConnected)cloudStatus(cloudQueue.length?'غير متصل — تغييرات محفوظة على هذا الجهاز بانتظار المزامنة':'غير متصل — عرض النسخة المحلية');
-  else if(cloudQueue.length)cloudStatus('مزامنة: '+cloudQueue.length+' تغييرات معلّقة — السجل الموحد');
-  else cloudStatus('✓ متصل — تمت المزامنة مع السحابة (السجل الموحد)');
+  else if(cloudQueue.length)cloudStatus((cloudConnected?'مزامنة':'غير متصل')+': '+cloudQueue.length+' تغييرات معلّقة'+(!queueDurable?' — لا تغلقي الصفحة قبل تأكيد الحفظ أو نزّلي نسخة احتياطية':''));
+  else if(!cloudConnected)cloudStatus('غير متصل — عرض النسخة المتاحة');
+  else cloudStatus('✓ متصل — تمت المزامنة مع السحابة (السجل الموحد 2)'+(localCacheFull?' — التخزين المحلي ممتلئ؛ الحفظ السحابي يعمل':''));
 }
 function persistCloudQueue(){
-  try{localStorage.setItem(CLOUD_QUEUE_KEY,JSON.stringify(cloudQueue));return true}
-  catch(err){console.error(err);cloudStatus('تنبيه: تعذر حفظ قائمة المزامنة محليًا');return false}
+  const snapshot=JSON.stringify(cloudQueue);
+  let localOK=false;
+  try{localStorage.setItem(CLOUD_QUEUE_KEY,snapshot);localOK=true;}catch(err){console.warn('Queue local cache unavailable',err);}
+  queueDurable=localOK||!cloudQueue.length;
+  // Serialized writes preserve order even if network responses and edits overlap.
+  queuePersistChain=queuePersistChain.catch(()=>{}).then(async()=>{
+    let idbOK=false;
+    try{await backupDB('readwrite',store=>store.put(snapshot,CLOUD_QUEUE_KEY));idbOK=true;}catch(err){console.warn('Queue IndexedDB unavailable',err);}
+    if(JSON.stringify(cloudQueue)===snapshot){queueDurable=localOK||idbOK||!cloudQueue.length;updateCloudStatus();}
+  });
+  return queuePersistChain;
 }
 function scheduleCloudSave(){
   if(!cloudStarted || applyingCloudState)return;
@@ -290,6 +309,11 @@ async function initSharedCloud(){
   $('cloudBackupDownload')?.addEventListener('click',downloadCloudBackup);
   $('manualCloudBackupDownload')?.addEventListener('click',downloadCloudBackup);
   cloudInitialLocal=initialLocal;
+  // Recover pending edits from either cache. Cloud receipts prevent replay of confirmed batches.
+  try{const raw=await backupDB('readonly',store=>store.get(CLOUD_QUEUE_KEY));const recovered=JSON.parse(raw||'[]');
+    if(Array.isArray(recovered)){const merged=new Map();for(const batch of [...recovered,...cloudQueue])if(batch?.id)merged.set(batch.id,batch);cloudQueue=[...merged.values()];}
+  }catch(err){console.warn('Queue recovery unavailable',err);}
+  window.addEventListener('beforeunload',e=>{if(cloudQueue.length&&!queueDurable){e.preventDefault();e.returnValue='';}});
   window.addEventListener('online',flushCloudQueue);
   window.addEventListener('focus',flushCloudQueue);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)flushCloudQueue();});
@@ -300,6 +324,7 @@ function readReportCheckpoints(){
   return mergeCloudCheckpoints(readLegacyStore(REPORT_CHECKPOINTS_KEY),readLegacyStore('qOptionsReportCheckpointsV1'));
 }
 function createReportCheckpoint(){
+  if(localCacheFull)return;
   try{
     const manualWeeks=readManualWeeks(),excelRanges=readExcelRanges();
     const state=JSON.stringify({manualWeeks,excelRanges});
@@ -310,7 +335,7 @@ function createReportCheckpoint(){
   }catch(err){console.warn('Could not save report checkpoint',err)}
 }
 function restoreReportCheckpoint(id){
-  if(!cloudReady&&!localStorage.getItem(UNIFIED_READY_KEY)){showToast('انتظري اكتمال نقل العقود أول مرة');return;}
+  if(!canEditLedger()){showToast('انتظري اكتمال نقل العقود أول مرة');return;}
   const checkpoint=readReportCheckpoints().find(item=>item.id===id);if(!checkpoint)return;
   if(!confirm('استعادة هذه النقطة؟ ستُستبدل الصفقات الحالية بالنسخة المحفوظة.'))return;
   createReportCheckpoint();
@@ -364,6 +389,7 @@ function selectedWeekKey(){
 }
 
 function readManualWeeks(){
+  if(ledgerMemoryJSON!==null)return JSON.parse(ledgerMemoryJSON)||{};
   try{const raw=localStorage.getItem(MANUAL_WEEKS_KEY);if(raw!==null)return JSON.parse(raw)||{};
     return unifiedGroups(readLegacyStore(LEGACY_MANUAL_KEY),readLegacyStore(LEGACY_EXCEL_KEY),legacyPendingGroups());
   }catch(_e){return {}}
@@ -500,7 +526,7 @@ function legacyPendingGroups(){
   return unifiedGroups(stores);
 }
 function changeUnifiedTrade(original,replacement){
-  if(!cloudReady&&!localStorage.getItem(UNIFIED_READY_KEY)){showToast('انتظري اكتمال نقل العقود أول مرة');return false;}
+  if(!canEditLedger()){showToast('انتظري اكتمال نقل العقود أول مرة');return false;}
   const groups=readManualWeeks(),sig=original?tradeStorageSignature(original):null;
   if(sig!==null)for(const key of Object.keys(groups)){
     groups[key]=cloudRows(groups[key]).filter(t=>tradeStorageSignature(t)!==sig);
@@ -893,7 +919,7 @@ function renderCharts(ordered,byDay,winCount,lossCount,stoppedCount=0,flatCount=
 
 async function handleFile(file){
   try{
-    if(!cloudReady&&!localStorage.getItem(UNIFIED_READY_KEY)){showToast('انتظري اكتمال نقل العقود أول مرة');return;}
+    if(!canEditLedger()){showToast('انتظري اكتمال نقل العقود أول مرة');return;}
     const ext=file.name.split('.').pop().toLowerCase();
     let normalized=[];
 
@@ -1791,7 +1817,7 @@ $('demoBtn').addEventListener('click',openManualEntry);
 $('manualClose').addEventListener('click',closeManualEntry);
 $('manualTradeForm').addEventListener('submit',e=>{
   e.preventDefault();
-  if(!cloudReady&&!localStorage.getItem(UNIFIED_READY_KEY)){showToast('انتظري اكتمال نقل العقود أول مرة');return;}
+  if(!canEditLedger()){showToast('انتظري اكتمال نقل العقود أول مرة');return;}
   const buy=num($('manualBuy').value),sell=num($('manualSell').value);
   const original=manualEditIndex>=0?manualTrades[manualEditIndex]:null;
   const date=original?.date || $('fromDate').value || currentWeekRange().from;
@@ -1802,7 +1828,7 @@ $('manualTradeForm').addEventListener('submit',e=>{
   resetManualEditor();
   renderManualTrades();
   $('manualSymbol').focus();
-  showToast(wasEditing?'تم تعديل الصفقة':'تمت إضافة الصفقة');
+  showToast(wasEditing?'تم تعديل الصفقة — بانتظار تأكيد السحابة':'تمت إضافة الصفقة — بانتظار تأكيد السحابة');
 });
 $('manualTradesBody').addEventListener('click',e=>{
   const edit=e.target.closest('.manual-edit');
