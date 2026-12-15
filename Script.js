@@ -28,18 +28,27 @@ const CLOUD_BACKUP_KEY='qOptions2026BeforeMigrationV1';
 let cloudRootRef=null, cloudReady=false, cloudStarted=false, cloudConnected=false;
 let applyingCloudState=false, cloudSending=false, cloudRetryTimer=null;
 let cloudRemoteState=null, cloudLocalBaseline=null;
+let migrationBackupText=null, cloudLastError='', cloudConnectionTimer=null;
+function putLocalIfChanged(key,value){const json=JSON.stringify(value);if(localStorage.getItem(key)!==json)localStorage.setItem(key,json);}
+function backupDB(mode,action){return new Promise((resolve,reject)=>{
+  const req=indexedDB.open('QOptionsMigrationBackups',1);
+  req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains('backups'))req.result.createObjectStore('backups');};
+  req.onerror=()=>reject(req.error);req.onblocked=()=>reject(new Error('IndexedDB blocked'));
+  req.onsuccess=()=>{const db=req.result;let tx,op;try{tx=db.transaction('backups',mode);op=action(tx.objectStore('backups'));}catch(e){db.close();reject(e);return;}
+    tx.oncomplete=()=>{db.close();resolve(op.result);};tx.onerror=tx.onabort=()=>{db.close();reject(tx.error||op.error);};};
+});}
 let cloudQueue=[];
 try{cloudQueue=JSON.parse(localStorage.getItem(CLOUD_QUEUE_KEY)||'[]')||[]}catch(_e){}
 if(!Array.isArray(cloudQueue))cloudQueue=[];
 
 function writeManualWeeks(weeks,{sync=true}={}){
   if(sync && !applyingCloudState) createReportCheckpoint();
-  localStorage.setItem(MANUAL_WEEKS_KEY,JSON.stringify(weeks||{}));
+  putLocalIfChanged(MANUAL_WEEKS_KEY,weeks||{});
   if(sync) scheduleCloudSave();
 }
 function writeExcelRanges(ranges,{sync=true}={}){
   if(sync && !applyingCloudState) createReportCheckpoint();
-  localStorage.setItem(EXCEL_RANGES_KEY,JSON.stringify(ranges||{}));
+  putLocalIfChanged(EXCEL_RANGES_KEY,ranges||{});
   if(sync) scheduleCloudSave();
 }
 function sharedCloudPayload(){
@@ -95,7 +104,7 @@ function cloudStatus(message){
   for(const id of ['cloudSyncStatus','manualCloudSyncStatus']){const el=$(id);if(el)el.textContent=message;}
 }
 function updateCloudStatus(){
-  if(!cloudReady)cloudStatus('المزامنة: جارٍ الاتصال…');
+  if(!cloudReady)cloudStatus(cloudLastError||'المزامنة: جارٍ الاتصال…');
   else if(!cloudConnected)cloudStatus(cloudQueue.length?'غير متصل — تغييرات محفوظة على هذا الجهاز بانتظار المزامنة':'غير متصل — عرض النسخة المحلية');
   else if(cloudQueue.length)cloudStatus('جارٍ مزامنة التغييرات…');
   else cloudStatus('✓ متصل — تمت المزامنة مع السحابة');
@@ -111,7 +120,7 @@ function scheduleCloudSave(){
   cloudLocalBaseline=next;
   if(!changes.length)return;
   const id=(globalThis.crypto?.randomUUID?.()||`${Date.now()}-${Math.random().toString(36).slice(2)}`).replace(/[^a-zA-Z0-9-]/g,'');
-  cloudQueue.push({id,changes,checkpoints:next.checkpoints});
+  cloudQueue.push({id,changes});
   persistCloudQueue();updateCloudStatus();flushCloudQueue();
 }
 function mergeStoredRanges(first,second){
@@ -130,7 +139,8 @@ function applyCloudStores(data){
     const clean=store=>Object.fromEntries(Object.entries(store||{}).map(([k,v])=>[k,cloudRows(v)]).filter(([,v])=>v.length));
     writeManualWeeks(clean(data?.manualWeeks),{sync:false});
     writeExcelRanges(clean(data?.excelRanges),{sync:false});
-    localStorage.setItem(REPORT_CHECKPOINTS_KEY,JSON.stringify(cloudRows(data?.checkpoints)));
+    // History is optional; a full local history must not block trade synchronization.
+    try{putLocalIfChanged(REPORT_CHECKPOINTS_KEY,mergeCloudCheckpoints(readReportCheckpoints(),data?.checkpoints));}catch(err){console.warn('Local history retained; insufficient storage',err);}
     cloudLocalBaseline=sharedCloudPayload();
   }finally{applyingCloudState=false;}
   activeManualWeekKey=selectedWeekKey();
@@ -173,8 +183,10 @@ function flushCloudQueue(){
     clearTimeout(cloudRetryTimer);cloudRetryTimer=setTimeout(flushCloudQueue,5000);
   });
 }
-function downloadCloudBackup(){
+async function downloadCloudBackup(){
   let saved=null;try{saved=localStorage.getItem(CLOUD_BACKUP_KEY)}catch(_e){}
+  if(!saved){try{saved=await backupDB('readonly',store=>store.get(CLOUD_BACKUP_KEY))}catch(_e){}}
+  saved=saved||migrationBackupText;
   if(!saved){showToast('لا توجد نسخة قديمة محفوظة على هذا الجهاز');return}
   const url=URL.createObjectURL(new Blob([saved],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='Q-Options-before-firebase-2026.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
@@ -183,10 +195,17 @@ async function initSharedCloud(){
   if(cloudStarted)return;
   cloudStarted=true;cloudLocalBaseline=sharedCloudPayload();
   const initialLocal=cloudLocalBaseline;
-  try{
-    if(!localStorage.getItem(CLOUD_BACKUP_KEY))localStorage.setItem(CLOUD_BACKUP_KEY,JSON.stringify({...initialLocal,savedAt:Date.now()}));
-  }catch(err){console.warn('Could not save migration backup',err);showToast('تعذر إنشاء النسخة الاحتياطية المحلية')}
+  migrationBackupText=JSON.stringify({...initialLocal,savedAt:Date.now()});
+  // Save independently of the localStorage quota, without delaying the connection.
+  (async()=>{try{if(localStorage.getItem(CLOUD_BACKUP_KEY))return;}catch(_e){}
+    try{const existing=await backupDB('readonly',store=>store.get(CLOUD_BACKUP_KEY));
+      if(existing){migrationBackupText=existing;return;}
+      await backupDB('readwrite',store=>store.add(migrationBackupText,CLOUD_BACKUP_KEY));
+    }catch(err){console.warn('Backup persistence unavailable',err);showToast('النسخة الاحتياطية متاحة للتنزيل من الصفحة؛ احفظيها قبل إغلاقها');}
+  })();
   $('cloudBackupDownload')?.addEventListener('click',downloadCloudBackup);
+  $('manualCloudBackupDownload')?.addEventListener('click',downloadCloudBackup);
+  cloudConnectionTimer=setTimeout(()=>{if(!cloudReady){cloudLastError='لم يكتمل الاتصال — تحققي من الإنترنت وصلاحيات Firebase';updateCloudStatus();}},12000);
   try{
     if(!window.firebase)throw new Error('Firebase SDK unavailable');
     const app=firebase.apps.find(a=>a.name==='qOptions2026')||firebase.initializeApp(FIREBASE_CONFIG,'qOptions2026');
@@ -205,17 +224,17 @@ async function initSharedCloud(){
           if(!result.committed)throw new Error('Cloud initialization not committed');
           cloudRemoteState=result.snapshot.val();
         }
-        cloudReady=true;displayCloudState();updateCloudStatus();
+        displayCloudState();cloudReady=true;cloudLastError='';clearTimeout(cloudConnectionTimer);updateCloudStatus();
         cloudRootRef.on('value',snapshot=>{
           const data=snapshot.val();
           if(!data?.initialized){cloudStatus('تنبيه: قاعدة البيانات غير مهيأة؛ احتفظي بالنسخة المحلية');return;}
-          cloudRemoteState=data;displayCloudState();updateCloudStatus();
+          cloudRemoteState=data;try{displayCloudState();updateCloudStatus();}catch(err){console.error('Local cache update failed',err);cloudStatus('تعذر تحديث التخزين المحلي — احفظي النسخة الاحتياطية');}
         },err=>{console.error('Firebase listen failed',err);cloudStatus('المزامنة السحابية غير متاحة — تحققي من الصلاحيات')});
         flushCloudQueue();showToast('تم الاتصال بقاعدة الصفقات المشتركة');
-      }catch(err){console.error('Firebase initialization failed',err);cloudStatus('تعذر الاتصال — البيانات المحلية محفوظة؛ إعادة المحاولة…');setTimeout(initialize,5000);}
+      }catch(err){console.error('Firebase initialization failed',err);cloudReady=false;cloudLastError=err?.name==='QuotaExceededError'?'مساحة التخزين المحلية ممتلئة — احفظي نسخة العقود':'تعذر الاتصال ('+(err?.code||err?.name||'خطأ غير محدد')+') — إعادة المحاولة…';cloudStatus(cloudLastError);setTimeout(initialize,5000);}
     };
     await initialize();
-  }catch(err){console.error('Firebase SDK initialization failed',err);cloudStatus('تعذر تشغيل المزامنة — أعيدي تحميل الصفحة');}
+  }catch(err){console.error('Firebase SDK initialization failed',err);clearTimeout(cloudConnectionTimer);cloudLastError='تعذر تشغيل المزامنة — أعيدي تحميل الصفحة';cloudStatus(cloudLastError);}
 }
 
 function readReportCheckpoints(){
