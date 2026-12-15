@@ -106,8 +106,8 @@ function cloudStatus(message){
 function updateCloudStatus(){
   if(!cloudReady)cloudStatus(cloudLastError||'المزامنة: جارٍ الاتصال…');
   else if(!cloudConnected)cloudStatus(cloudQueue.length?'غير متصل — تغييرات محفوظة على هذا الجهاز بانتظار المزامنة':'غير متصل — عرض النسخة المحلية');
-  else if(cloudQueue.length)cloudStatus('جارٍ مزامنة التغييرات…');
-  else cloudStatus('✓ متصل — تمت المزامنة مع السحابة');
+  else if(cloudQueue.length)cloudStatus('مزامنة: '+cloudQueue.length+' تغييرات معلّقة — HTTPS 4');
+  else cloudStatus('✓ متصل — تمت المزامنة مع السحابة (HTTPS 4)');
 }
 function persistCloudQueue(){
   try{localStorage.setItem(CLOUD_QUEUE_KEY,JSON.stringify(cloudQueue));return true}
@@ -161,32 +161,102 @@ function displayCloudState(){
   for(const batch of cloudQueue){if(!view.appliedChanges?.[batch.id])view=applyCloudBatch(view,batch)}
   applyCloudStores(view);
 }
-function flushCloudQueue(){
-  if(!cloudReady || !cloudConnected || cloudSending || !cloudQueue.length)return;
-  const batch=cloudQueue[0];cloudSending=true;clearTimeout(cloudRetryTimer);
-  cloudRootRef.transaction(current=>{
-    const base=current||{};
-    if(base.appliedChanges?.[batch.id])return base;
-    const updated=applyCloudBatch(base,batch);
-    const receipts={...(base.appliedChanges||{}),[batch.id]:Date.now()};
-    // Bounded replay receipts for interrupted sessions.
-    updated.appliedChanges=Object.fromEntries(Object.entries(receipts).sort((a,b)=>b[1]-a[1]).slice(0,1000));
-    updated.updatedAt=Date.now();return updated;
-  },undefined,false).then(result=>{
-    if(!result.committed)throw new Error('Cloud transaction not committed');
-    cloudQueue=cloudQueue.filter(item=>item.id!==batch.id);persistCloudQueue();
-    cloudRemoteState=result.snapshot.val();displayCloudState();
-    cloudSending=false;updateCloudStatus();flushCloudQueue();
-  }).catch(err=>{
-    cloudSending=false;console.error('Firebase save failed',err);
-    cloudStatus('تعذرت المزامنة — التغييرات محفوظة محليًا وستتم إعادة المحاولة');
-    clearTimeout(cloudRetryTimer);cloudRetryTimer=setTimeout(flushCloudQueue,5000);
-  });
+// Direct HTTPS REST synchronization; conditional writes protect concurrent devices.
+const CLOUD_REST_URL=FIREBASE_CONFIG.databaseURL.replace(/\/$/,'')+'/'+CLOUD_ROOT_PATH;
+let cloudCycleBusy=false,cloudPollTimer=null,cloudVersion=undefined;
+async function cloudRequest(path='',options={}){
+  const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),15000);
+  try{
+    const res=await fetch(CLOUD_REST_URL+path+'.json',{cache:'no-store',...options,signal:controller.signal});
+    if(!res.ok && res.status!==412)throw new Error('HTTP '+res.status);
+    return {status:res.status,data:await res.json(),etag:res.headers.get('ETag')};
+  }finally{clearTimeout(timeout);}
 }
+function queueCloudPoll(delay=5000){clearTimeout(cloudPollTimer);cloudPollTimer=setTimeout(runCloudCycle,delay);}
+function flushCloudQueue(){if(cloudStarted && !cloudCycleBusy)queueCloudPoll(0);}
+function cloudPhase(message){cloudStatus('HTTPS 4 — '+message);}
+async function readCloudTradeStores(){
+  const [manual,excel]=await Promise.all([cloudRequest('/manualWeeks'),cloudRequest('/excelRanges')]);
+  return {initialized:true,manualWeeks:manual.data||{},excelRanges:excel.data||{}};
+}
+async function updateCloudWeek(field,week,transform){
+  if(!['manualWeeks','excelRanges'].includes(field)||!/^\d{4}-\d{2}-\d{2}__\d{4}-\d{2}-\d{2}$/.test(week))throw new Error('مسار أسبوع غير صالح: '+week);
+  const path='/'+field+'/'+week;
+  for(let attempt=0;attempt<5;attempt++){
+    const read=await cloudRequest(path,{headers:{'X-Firebase-ETag':'true'}});
+    const old=cloudRows(read.data),next=transform(old);
+    if(cloudEqual(old,next))return;
+    if(!read.etag)throw new Error('لم يسمح المتصفح بقراءة ETag؛ لا يمكن الحفظ الآمن');
+    const result=await cloudRequest(path,{method:'PUT',headers:{'Content-Type':'application/json','if-match':read.etag},body:JSON.stringify(next.length?next:null)});
+    if(result.status!==412)return;
+  }
+  throw new Error('تعارض متكرر في حفظ الأسبوع '+week);
+}
+async function sendCloudBatch(batch){
+  if(!batch||typeof batch.id!=='string'||!/^[a-zA-Z0-9-]+$/.test(batch.id)||!Array.isArray(batch.changes))throw new Error('توجد تغييرات محلية غير صالحة؛ نزّلي النسخة الاحتياطية');
+  const receipt='/appliedChanges/'+batch.id;
+  if((await cloudRequest(receipt)).data!=null)return;
+  const groups=new Map();
+  for(const change of batch.changes){
+    const key=JSON.stringify([change.field,change.week]);
+    if(!groups.has(key))groups.set(key,[]);
+    groups.get(key).push(change);
+  }
+  for(const [key,changes] of groups){
+    const [field,week]=JSON.parse(key);
+    await updateCloudWeek(field,week,old=>{
+      let rows=old;
+      for(const change of changes){
+        const first=rows.findIndex(t=>tradeStorageSignature(t)===change.sig);
+        rows=rows.filter(t=>tradeStorageSignature(t)!==change.sig);
+        rows.splice(first<0?rows.length:first,0,...cloudRows(change.rows));
+      }
+      return rows;
+    });
+  }
+  await cloudRequest(receipt,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(Date.now())});
+}
+async function runCloudCycle(){
+  if(cloudCycleBusy)return;cloudCycleBusy=true;clearTimeout(cloudPollTimer);
+  let delay=5000,phase='قراءة حالة قاعدة البيانات';
+  try{
+    if(!cloudReady){
+      cloudPhase(phase);
+      const initialized=(await cloudRequest('/initialized')).data;
+      if(initialized!==true){
+        phase='نقل العقود المحلية لأول مرة';cloudPhase(phase);
+        const local=cloudInitialLocal||sharedCloudPayload();
+        for(const field of ['manualWeeks','excelRanges'])for(const [week,rows] of Object.entries(local[field]||{})){
+          await updateCloudWeek(field,week,old=>mergeTradesWithoutDuplicates(old,cloudRows(rows)));
+        }
+        await cloudRequest('/initialized',{method:'PUT',headers:{'Content-Type':'application/json'},body:'true'});
+      }
+    }
+    // Preserve old pending batches; only remove each after a confirmed receipt.
+    for(let i=0;i<8&&cloudQueue.length;i++){
+      const batch=cloudQueue[0];phase='حفظ التغييرات المعلقة ('+cloudQueue.length+')';cloudPhase(phase);
+      await sendCloudBatch(batch);
+      cloudQueue=cloudQueue.filter(item=>item.id!==batch.id);persistCloudQueue();
+    }
+    phase='قراءة العقود من السحابة';if(!cloudReady||cloudQueue.length)cloudPhase(phase);
+    const state=await readCloudTradeStores();
+    const changed=!cloudRemoteState||!cloudEqual(cloudRemoteState,state)||cloudQueue.length;
+    cloudRemoteState=state;
+    phase='عرض العقود وتحديث الجهاز';
+    if(changed||!cloudReady)displayCloudState();
+    cloudReady=true;cloudConnected=true;cloudLastError='';updateCloudStatus();
+    if(cloudQueue.length)delay=500;
+  }catch(err){
+    console.error('HTTPS 4 sync failed',phase,err);cloudConnected=false;
+    const reason=err?.name==='AbortError'?'انتهت مهلة الاتصال':err?.name==='QuotaExceededError'?'التخزين المحلي ممتلئ':String(err?.message||err);
+    cloudLastError='HTTPS 4 — '+phase+': '+reason;cloudStatus(cloudLastError);
+  }finally{cloudCycleBusy=false;queueCloudPoll(delay);}
+}
+let cloudInitialLocal=null;
 async function downloadCloudBackup(){
   let saved=null;try{saved=localStorage.getItem(CLOUD_BACKUP_KEY)}catch(_e){}
   if(!saved){try{saved=await backupDB('readonly',store=>store.get(CLOUD_BACKUP_KEY))}catch(_e){}}
-  saved=saved||migrationBackupText;
+  saved=JSON.stringify({current:sharedCloudPayload(),pendingChanges:cloudQueue,previousBackup:saved||migrationBackupText,savedAt:Date.now()});
   if(!saved){showToast('لا توجد نسخة قديمة محفوظة على هذا الجهاز');return}
   const url=URL.createObjectURL(new Blob([saved],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='Q-Options-before-firebase-2026.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
@@ -205,36 +275,11 @@ async function initSharedCloud(){
   })();
   $('cloudBackupDownload')?.addEventListener('click',downloadCloudBackup);
   $('manualCloudBackupDownload')?.addEventListener('click',downloadCloudBackup);
-  cloudConnectionTimer=setTimeout(()=>{if(!cloudReady){cloudLastError='لم يكتمل الاتصال — تحققي من الإنترنت وصلاحيات Firebase';updateCloudStatus();}},12000);
-  try{
-    if(!window.firebase)throw new Error('Firebase SDK unavailable');
-    const app=firebase.apps.find(a=>a.name==='qOptions2026')||firebase.initializeApp(FIREBASE_CONFIG,'qOptions2026');
-    const database=app.database();cloudRootRef=database.ref(CLOUD_ROOT_PATH);
-    database.ref('.info/connected').on('value',snapshot=>{cloudConnected=snapshot.val()===true;updateCloudStatus();flushCloudQueue()});
-    const initialize=async()=>{
-      try{
-        const first=await cloudRootRef.once('value');
-        if(first.val()?.initialized){cloudRemoteState=first.val();}
-        else{
-          // Atomic first-device migration; never overwrite an already initialized database.
-          const result=await cloudRootRef.transaction(current=>{
-            const remote=current||{};if(remote.initialized)return remote;
-            return {...remote,initialized:true,manualWeeks:mergeStoredRanges(remote.manualWeeks,initialLocal.manualWeeks),excelRanges:mergeStoredRanges(remote.excelRanges,initialLocal.excelRanges),checkpoints:mergeCloudCheckpoints(remote.checkpoints,initialLocal.checkpoints),updatedAt:Date.now()};
-          },undefined,false);
-          if(!result.committed)throw new Error('Cloud initialization not committed');
-          cloudRemoteState=result.snapshot.val();
-        }
-        displayCloudState();cloudReady=true;cloudLastError='';clearTimeout(cloudConnectionTimer);updateCloudStatus();
-        cloudRootRef.on('value',snapshot=>{
-          const data=snapshot.val();
-          if(!data?.initialized){cloudStatus('تنبيه: قاعدة البيانات غير مهيأة؛ احتفظي بالنسخة المحلية');return;}
-          cloudRemoteState=data;try{displayCloudState();updateCloudStatus();}catch(err){console.error('Local cache update failed',err);cloudStatus('تعذر تحديث التخزين المحلي — احفظي النسخة الاحتياطية');}
-        },err=>{console.error('Firebase listen failed',err);cloudStatus('المزامنة السحابية غير متاحة — تحققي من الصلاحيات')});
-        flushCloudQueue();showToast('تم الاتصال بقاعدة الصفقات المشتركة');
-      }catch(err){console.error('Firebase initialization failed',err);cloudReady=false;cloudLastError=err?.name==='QuotaExceededError'?'مساحة التخزين المحلية ممتلئة — احفظي نسخة العقود':'تعذر الاتصال ('+(err?.code||err?.name||'خطأ غير محدد')+') — إعادة المحاولة…';cloudStatus(cloudLastError);setTimeout(initialize,5000);}
-    };
-    await initialize();
-  }catch(err){console.error('Firebase SDK initialization failed',err);clearTimeout(cloudConnectionTimer);cloudLastError='تعذر تشغيل المزامنة — أعيدي تحميل الصفحة';cloudStatus(cloudLastError);}
+  cloudInitialLocal=initialLocal;
+  window.addEventListener('online',flushCloudQueue);
+  window.addEventListener('focus',flushCloudQueue);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)flushCloudQueue();});
+  await runCloudCycle();
 }
 
 function readReportCheckpoints(){
@@ -1806,7 +1851,7 @@ function handleSelectedWeekChange(){
 }
 $('fromDate').addEventListener('change',handleSelectedWeekChange);
 $('toDate').addEventListener('change',handleSelectedWeekChange);
-window.addEventListener('beforeunload',()=>{saveManualDraft();saveActiveManualWeek()});
+window.addEventListener('beforeunload',()=>{saveManualDraft()});
 
 // عند كل فتح للموقع نبدأ تلقائياً بأسبوع التداول الحالي (الاثنين–الجمعة).
 // يمكن للمستخدم بعد ذلك اختيار أي أسبوع أو شهر سابق يدوياً كالمعتاد.
