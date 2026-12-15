@@ -31,7 +31,7 @@
         <h1>WEEKLY REPORT</h1>
         <h2>التقرير الأسبوعي</h2>
 
-        <div class="date-range" title="يتم ضبطه تلقائياً على الأسبوع الحالي ويمكن تغييره يدوياً">
+        <div class="date-range" title="يتم حفظ الفترة المختارة ويمكن تغييرها يدوياً">
           <span class="date-icon">◷</span>
           <div class="date-field">
             <small>من</small>
@@ -52,12 +52,12 @@
         <label class="action-btn action-primary upload-btn" for="excelFile">
           <input id="excelFile" type="file" accept=".xlsx,.xls,.csv" hidden>
           <span class="action-icon">▦</span>
-          <span class="action-text"><b>إدخال الصفقات من Excel</b><small>Excel / CSV</small></span>
+          <span class="action-text"><b>إدخال الصفقات من Excel</b><small>إضافة إلى السجل الموحد</small></span>
         </label>
 
         <button id="demoBtn" class="action-btn" type="button">
           <span class="action-icon">＋</span>
-          <span class="action-text"><b>إدخال الصفقات يدويًا</b><small>إدخال يدوي</small></span>
+          <span class="action-text"><b>إدخال الصفقات يدويًا</b><small>إضافة وتعديل السجل الموحد</small></span>
         </button>
 
         <button id="pdfBtn" class="action-btn action-dark" type="button" hidden>
@@ -225,7 +225,7 @@
       </form>
 
       <section class="manual-list-card">
-        <div class="manual-list-title"><h3>صفقات هذا الأسبوع</h3><span id="manualCount">0 صفقة</span></div>
+        <div class="manual-list-title"><h3>جميع صفقات الفترة (يدوي وExcel)</h3><span id="manualCount">0 صفقة</span></div>
         <div class="manual-table-scroll">
           <table><thead><tr><th>الشركة</th><th>الأوبشن</th><th>السترايك</th><th>الدخول</th><th>الخروج</th><th>الربح</th><th>النسبة</th><th>الحالة</th><th>Status</th><th>الملاحظات</th><th></th></tr></thead><tbody id="manualTradesBody"></tbody></table>
         </div>
@@ -262,6 +262,6 @@
   <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
-  <script src="Script.js?v=FIREBASE-2026-HTTPS-4"></script>
+  <script src="Script.js?v=FIREBASE-2026-UNIFIED-1"></script>
 </body>
 </html>

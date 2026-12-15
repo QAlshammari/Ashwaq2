@@ -8,10 +8,14 @@ let activeManualWeekKey = '';
 const $ = id => document.getElementById(id);
 const REPORT_WIDTH = 1600;
 const SAVED_RANGE_KEY = 'qOptionsSelectedReportRange';
-const MANUAL_WEEKS_KEY = 'qOptionsManualTradesByWeekV1';
-const EXCEL_RANGES_KEY = 'qOptionsExcelTradesByRangeV1';
+const LEGACY_MANUAL_KEY = 'qOptionsManualTradesByWeekV1';
+const LEGACY_EXCEL_KEY = 'qOptionsExcelTradesByRangeV1';
+const LEGACY_QUEUE_KEY = 'qOptions2026PendingChangesV1';
+const MANUAL_WEEKS_KEY = 'qOptionsUnifiedTradesV1';
+const UNIFIED_READY_KEY = 'qOptionsUnifiedMigratedV1';
+const EXCEL_RANGES_KEY = 'qOptionsUnifiedUnusedExcelV1';
 const MANUAL_DRAFTS_KEY = 'qOptionsManualDraftsByWeekV1';
-const REPORT_CHECKPOINTS_KEY = 'qOptionsReportCheckpointsV1';
+const REPORT_CHECKPOINTS_KEY = 'qOptionsUnifiedCheckpointsV1';
 const MANUAL_PAGE_OPEN_KEY = 'qOptionsManualPageOpenV1';
 const FIREBASE_CONFIG = {
   apiKey:'AIzaSyAl8kINnBU9-BiI_F3hcGgGmqLmAHWGecs',
@@ -22,9 +26,10 @@ const FIREBASE_CONFIG = {
   appId:'1:654345473672:web:3393e6891b4c34004a193d',
   databaseURL:'https://q-options-2026-default-rtdb.europe-west1.firebasedatabase.app'
 };
-const CLOUD_ROOT_PATH='qOptionsSharedV1';
-const CLOUD_QUEUE_KEY='qOptions2026PendingChangesV1';
-const CLOUD_BACKUP_KEY='qOptions2026BeforeMigrationV1';
+const CLOUD_ROOT_PATH='qOptionsUnifiedV1';
+const LEGACY_CLOUD_ROOT='qOptionsSharedV1';
+const CLOUD_QUEUE_KEY='qOptionsUnifiedPendingV1';
+const CLOUD_BACKUP_KEY='qOptionsUnifiedBeforeMigrationV1';
 let cloudRootRef=null, cloudReady=false, cloudStarted=false, cloudConnected=false;
 let applyingCloudState=false, cloudSending=false, cloudRetryTimer=null;
 let cloudRemoteState=null, cloudLocalBaseline=null;
@@ -69,7 +74,7 @@ function cloudBuckets(list){
 }
 function cloudDiff(before,after){
   const changes=[];
-  for(const field of ['manualWeeks','excelRanges']){
+  for(const field of ['manualWeeks']){
     const oldStore=before?.[field]||{},newStore=after?.[field]||{};
     for(const week of new Set([...Object.keys(oldStore),...Object.keys(newStore)])){
       const oldRows=cloudBuckets(oldStore[week]),newRows=cloudBuckets(newStore[week]);
@@ -89,7 +94,7 @@ function mergeCloudCheckpoints(a,b){
 function applyCloudBatch(state,batch){
   const result={...state,initialized:true,manualWeeks:{...(state?.manualWeeks||{})},excelRanges:{...(state?.excelRanges||{})}};
   for(const change of batch.changes||[]){
-    if(!['manualWeeks','excelRanges'].includes(change.field))continue;
+    if(change.field!=='manualWeeks')continue;
     const group=result[change.field];
     const rows=cloudRows(group[change.week]);
     const first=rows.findIndex(t=>tradeStorageSignature(t)===change.sig);
@@ -106,8 +111,8 @@ function cloudStatus(message){
 function updateCloudStatus(){
   if(!cloudReady)cloudStatus(cloudLastError||'المزامنة: جارٍ الاتصال…');
   else if(!cloudConnected)cloudStatus(cloudQueue.length?'غير متصل — تغييرات محفوظة على هذا الجهاز بانتظار المزامنة':'غير متصل — عرض النسخة المحلية');
-  else if(cloudQueue.length)cloudStatus('مزامنة: '+cloudQueue.length+' تغييرات معلّقة — HTTPS 4');
-  else cloudStatus('✓ متصل — تمت المزامنة مع السحابة (HTTPS 4)');
+  else if(cloudQueue.length)cloudStatus('مزامنة: '+cloudQueue.length+' تغييرات معلّقة — السجل الموحد');
+  else cloudStatus('✓ متصل — تمت المزامنة مع السحابة (السجل الموحد)');
 }
 function persistCloudQueue(){
   try{localStorage.setItem(CLOUD_QUEUE_KEY,JSON.stringify(cloudQueue));return true}
@@ -138,15 +143,15 @@ function applyCloudStores(data){
   try{
     const clean=store=>Object.fromEntries(Object.entries(store||{}).map(([k,v])=>[k,cloudRows(v)]).filter(([,v])=>v.length));
     writeManualWeeks(clean(data?.manualWeeks),{sync:false});
-    writeExcelRanges(clean(data?.excelRanges),{sync:false});
+    // Legacy Excel data stays archived; the unified ledger is the only live store.
     // History is optional; a full local history must not block trade synchronization.
-    try{putLocalIfChanged(REPORT_CHECKPOINTS_KEY,mergeCloudCheckpoints(readReportCheckpoints(),data?.checkpoints));}catch(err){console.warn('Local history retained; insufficient storage',err);}
+    // Checkpoints remain local, including the original historical archive.
     cloudLocalBaseline=sharedCloudPayload();
   }finally{applyingCloudState=false;}
   activeManualWeekKey=selectedWeekKey();
-  manualTrades=readManualWeeks()[activeManualWeekKey]||[];
+  manualTrades=storedTradesForSelectedRange();
   if(beforeEdit){
-    const index=manualTrades.findIndex(t=>cloudEqual(t,beforeEdit));
+    const index=manualTrades.findIndex(t=>tradeStorageSignature(t)===tradeStorageSignature(beforeEdit));
     if(index>=0){manualEditIndex=index;saveManualDraft();}
     else{resetManualEditor();showToast('تغيرت الصفقة على جهاز آخر؛ افتحيها مجددًا للتعديل');}
   }
@@ -164,24 +169,25 @@ function displayCloudState(){
 // Direct HTTPS REST synchronization; conditional writes protect concurrent devices.
 const CLOUD_REST_URL=FIREBASE_CONFIG.databaseURL.replace(/\/$/,'')+'/'+CLOUD_ROOT_PATH;
 let cloudCycleBusy=false,cloudPollTimer=null,cloudVersion=undefined;
-async function cloudRequest(path='',options={}){
+async function cloudRequest(path='',options={},base=CLOUD_REST_URL){
   const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),15000);
   try{
-    const res=await fetch(CLOUD_REST_URL+path+'.json',{cache:'no-store',...options,signal:controller.signal});
+    const res=await fetch(base+path+'.json',{cache:'no-store',...options,signal:controller.signal});
     if(!res.ok && res.status!==412)throw new Error('HTTP '+res.status);
     return {status:res.status,data:await res.json(),etag:res.headers.get('ETag')};
   }finally{clearTimeout(timeout);}
 }
 function queueCloudPoll(delay=5000){clearTimeout(cloudPollTimer);cloudPollTimer=setTimeout(runCloudCycle,delay);}
 function flushCloudQueue(){if(cloudStarted && !cloudCycleBusy)queueCloudPoll(0);}
-function cloudPhase(message){cloudStatus('HTTPS 4 — '+message);}
+function cloudPhase(message){cloudStatus('السجل الموحد — '+message);}
 async function readCloudTradeStores(){
-  const [manual,excel]=await Promise.all([cloudRequest('/manualWeeks'),cloudRequest('/excelRanges')]);
-  return {initialized:true,manualWeeks:manual.data||{},excelRanges:excel.data||{}};
+  const ledger=await cloudRequest('/weeks');
+  return {initialized:true,manualWeeks:ledger.data||{},excelRanges:{}};
 }
+
 async function updateCloudWeek(field,week,transform){
-  if(!['manualWeeks','excelRanges'].includes(field)||!/^\d{4}-\d{2}-\d{2}__\d{4}-\d{2}-\d{2}$/.test(week))throw new Error('مسار أسبوع غير صالح: '+week);
-  const path='/'+field+'/'+week;
+  if(field!=='manualWeeks'||!/^\d{4}-\d{2}-\d{2}__\d{4}-\d{2}-\d{2}$/.test(week))throw new Error('مسار أسبوع غير صالح: '+week);
+  const path='/weeks/'+week;
   for(let attempt=0;attempt<5;attempt++){
     const read=await cloudRequest(path,{headers:{'X-Firebase-ETag':'true'}});
     const old=cloudRows(read.data),next=transform(old);
@@ -223,13 +229,20 @@ async function runCloudCycle(){
     if(!cloudReady){
       cloudPhase(phase);
       const initialized=(await cloudRequest('/initialized')).data;
+      let deviceMigrated=false;try{deviceMigrated=localStorage.getItem(UNIFIED_READY_KEY)==='1'}catch(_e){}
       if(initialized!==true){
-        phase='نقل العقود المحلية لأول مرة';cloudPhase(phase);
+        phase='نسخ السجلين القديمين دون حذفهما';cloudPhase(phase);
+        const legacyBase=FIREBASE_CONFIG.databaseURL.replace(/\/$/,'')+'/'+LEGACY_CLOUD_ROOT;
+        const [manual,excel]=await Promise.all([cloudRequest('/manualWeeks',{},legacyBase),cloudRequest('/excelRanges',{},legacyBase)]);
         const local=cloudInitialLocal||sharedCloudPayload();
-        for(const field of ['manualWeeks','excelRanges'])for(const [week,rows] of Object.entries(local[field]||{})){
-          await updateCloudWeek(field,week,old=>mergeTradesWithoutDuplicates(old,cloudRows(rows)));
-        }
+        const all=unifiedGroups(manual.data,excel.data,readLegacyStore(LEGACY_MANUAL_KEY),readLegacyStore(LEGACY_EXCEL_KEY),local.manualWeeks,legacyPendingGroups());
+        for(const [week,rows] of Object.entries(all))await updateCloudWeek('manualWeeks',week,old=>mergeTradesWithoutDuplicates(old,rows));
         await cloudRequest('/initialized',{method:'PUT',headers:{'Content-Type':'application/json'},body:'true'});
+      }else if(!deviceMigrated){
+        // Only explicit pending legacy additions from another device are merged.
+        // Never overwrite the new ledger with a stale legacy cache or replay old deletes.
+        phase='نقل الإضافات المعلقة من هذا الجهاز';cloudPhase(phase);
+        for(const [week,rows] of Object.entries(legacyPendingGroups()))await updateCloudWeek('manualWeeks',week,old=>mergeTradesWithoutDuplicates(old,rows));
       }
     }
     // Preserve old pending batches; only remove each after a confirmed receipt.
@@ -244,19 +257,20 @@ async function runCloudCycle(){
     cloudRemoteState=state;
     phase='عرض العقود وتحديث الجهاز';
     if(changed||!cloudReady)displayCloudState();
+    try{localStorage.setItem(UNIFIED_READY_KEY,'1')}catch(_e){}
     cloudReady=true;cloudConnected=true;cloudLastError='';updateCloudStatus();
     if(cloudQueue.length)delay=500;
   }catch(err){
-    console.error('HTTPS 4 sync failed',phase,err);cloudConnected=false;
+    console.error('السجل الموحد sync failed',phase,err);cloudConnected=false;
     const reason=err?.name==='AbortError'?'انتهت مهلة الاتصال':err?.name==='QuotaExceededError'?'التخزين المحلي ممتلئ':String(err?.message||err);
-    cloudLastError='HTTPS 4 — '+phase+': '+reason;cloudStatus(cloudLastError);
+    cloudLastError='السجل الموحد — '+phase+': '+reason;cloudStatus(cloudLastError);
   }finally{cloudCycleBusy=false;queueCloudPoll(delay);}
 }
 let cloudInitialLocal=null;
 async function downloadCloudBackup(){
   let saved=null;try{saved=localStorage.getItem(CLOUD_BACKUP_KEY)}catch(_e){}
   if(!saved){try{saved=await backupDB('readonly',store=>store.get(CLOUD_BACKUP_KEY))}catch(_e){}}
-  saved=JSON.stringify({current:sharedCloudPayload(),pendingChanges:cloudQueue,previousBackup:saved||migrationBackupText,savedAt:Date.now()});
+  saved=JSON.stringify({current:sharedCloudPayload(),pendingChanges:cloudQueue,legacyManual:readLegacyStore(LEGACY_MANUAL_KEY),legacyExcel:readLegacyStore(LEGACY_EXCEL_KEY),legacyPending:readLegacyStore(LEGACY_QUEUE_KEY),previousBackup:saved||migrationBackupText,savedAt:Date.now()});
   if(!saved){showToast('لا توجد نسخة قديمة محفوظة على هذا الجهاز');return}
   const url=URL.createObjectURL(new Blob([saved],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download='Q-Options-before-firebase-2026.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
@@ -283,27 +297,27 @@ async function initSharedCloud(){
 }
 
 function readReportCheckpoints(){
-  try{return JSON.parse(localStorage.getItem(REPORT_CHECKPOINTS_KEY)||'[]')||[]}catch(_e){return []}
+  return mergeCloudCheckpoints(readLegacyStore(REPORT_CHECKPOINTS_KEY),readLegacyStore('qOptionsReportCheckpointsV1'));
 }
 function createReportCheckpoint(){
   try{
     const manualWeeks=readManualWeeks(),excelRanges=readExcelRanges();
     const state=JSON.stringify({manualWeeks,excelRanges});
-    const checkpoints=readReportCheckpoints();
+    const raw=readLegacyStore(REPORT_CHECKPOINTS_KEY),checkpoints=Array.isArray(raw)?raw:[];
     if(checkpoints[0]?.state===state)return;
     checkpoints.unshift({id:`${Date.now()}-${Math.random().toString(36).slice(2,7)}`,createdAt:Date.now(),state,manualWeeks,excelRanges});
     localStorage.setItem(REPORT_CHECKPOINTS_KEY,JSON.stringify(checkpoints.slice(0,40)));
   }catch(err){console.warn('Could not save report checkpoint',err)}
 }
 function restoreReportCheckpoint(id){
+  if(!cloudReady&&!localStorage.getItem(UNIFIED_READY_KEY)){showToast('انتظري اكتمال نقل العقود أول مرة');return;}
   const checkpoint=readReportCheckpoints().find(item=>item.id===id);if(!checkpoint)return;
   if(!confirm('استعادة هذه النقطة؟ ستُستبدل الصفقات الحالية بالنسخة المحفوظة.'))return;
   createReportCheckpoint();
   applyingCloudState=true;
-  writeManualWeeks(checkpoint.manualWeeks||{},{sync:false});
-  writeExcelRanges(checkpoint.excelRanges||{},{sync:false});
+  writeManualWeeks(unifiedGroups(checkpoint.manualWeeks,checkpoint.excelRanges),{sync:false});
   applyingCloudState=false;
-  activeManualWeekKey=selectedWeekKey();manualTrades=readManualWeeks()[activeManualWeekKey]||[];
+  activeManualWeekKey=selectedWeekKey();manualTrades=storedTradesForSelectedRange();
   trades=storedTradesForSelectedRange().map(t=>({...t}));importedWorkbookActive=trades.length>0;
   renderManualTrades();render();showLivePreview();scheduleCloudSave();
   showToast('تمت استعادة الصفقات');
@@ -350,14 +364,14 @@ function selectedWeekKey(){
 }
 
 function readManualWeeks(){
-  try{return JSON.parse(localStorage.getItem(MANUAL_WEEKS_KEY)||'{}')||{}}
-  catch(_e){return {}}
+  try{const raw=localStorage.getItem(MANUAL_WEEKS_KEY);if(raw!==null)return JSON.parse(raw)||{};
+    return unifiedGroups(readLegacyStore(LEGACY_MANUAL_KEY),readLegacyStore(LEGACY_EXCEL_KEY),legacyPendingGroups());
+  }catch(_e){return {}}
 }
 
-function readExcelRanges(){
-  try{return JSON.parse(localStorage.getItem(EXCEL_RANGES_KEY)||'{}')||{}}
-  catch(_e){return {}}
-}
+
+function readExcelRanges(){return {}}
+
 
 function readManualDrafts(){
   try{return JSON.parse(localStorage.getItem(MANUAL_DRAFTS_KEY)||'{}')||{}}
@@ -369,7 +383,7 @@ function currentManualDraft(){
     symbol:$('manualSymbol')?.value||'',option:$('manualOption')?.value||'',
     strike:$('manualStrike')?.value||'',buy:$('manualBuy')?.value||'',
     sell:$('manualSell')?.value||'',customStatus:$('manualStatus')?.value||'',notes:$('manualNotes')?.value||'',
-    editIndex:manualEditIndex
+    editIndex:manualEditIndex,editSignature:manualEditIndex>=0&&manualTrades[manualEditIndex]?tradeStorageSignature(manualTrades[manualEditIndex]):null
   };
 }
 
@@ -388,8 +402,9 @@ function restoreManualDraft(){
   $('manualSymbol').value=d.symbol||'';$('manualOption').value=d.option||'';
   $('manualStrike').value=d.strike||'';$('manualBuy').value=d.buy||'';
   $('manualSell').value=d.sell||'';$('manualStatus').value=d.customStatus||'';$('manualNotes').value=d.notes||'';
-  if(Number.isInteger(d.editIndex) && manualTrades[d.editIndex]){
-    manualEditIndex=d.editIndex;
+  const editIndex=d.editSignature?manualTrades.findIndex(t=>tradeStorageSignature(t)===d.editSignature):-1;
+  if(editIndex>=0){
+    manualEditIndex=editIndex;
     $('manualSubmit').textContent='حفظ التعديل';
     $('manualCancelEdit').hidden=false;
   }
@@ -407,38 +422,29 @@ function setManualPageOpen(value){
   try{localStorage.setItem(MANUAL_PAGE_OPEN_KEY,value?'1':'0')}catch(_e){}
 }
 
-function saveActiveManualWeek(){
-  if(!activeManualWeekKey) return;
-  try{
-    const weeks=readManualWeeks();
-    weeks[activeManualWeekKey]=manualTrades;
-    writeManualWeeks(weeks);
-  }catch(_e){}
-}
+function saveActiveManualWeek(){/* Each add/edit is saved individually; selection never rewrites the ledger. */}
+
 
 function tradeStorageSignature(trade){
-  return [
-    parseDate(trade?.date)||'',
-    String(trade?.symbol||'').trim().toUpperCase(),
-    String(trade?.option||'').trim().toUpperCase(),
-    String(trade?.strike||'').trim(),
-    Number(trade?.buy)||0,
-    trade?.sell===null || trade?.sell===undefined || trade?.sell==='' ? 'OPEN' : Number(trade.sell),
-    String(trade?.notes||'').trim()
-  ].join('|');
+  const strike=String(trade?.strike??'').trim();
+  return JSON.stringify([
+    parseDate(trade?.date)||'',String(trade?.symbol||'').trim().toUpperCase(),
+    String(trade?.option||'').trim().toUpperCase(),strike!==''&&Number.isFinite(Number(strike))?String(Number(strike)):strike,
+    Number(trade?.buy)||0,trade?.sell==null||trade?.sell===''?'OPEN':Number(trade.sell),
+    String(trade?.notes||'').trim(),String(trade?.customStatus||'').trim()
+  ]);
 }
 
+
 function mergeTradesWithoutDuplicates(existing,incoming){
-  const merged=[];
-  const seen=new Set();
-  [...(Array.isArray(existing)?existing:[]),...(Array.isArray(incoming)?incoming:[])].forEach(trade=>{
+  const merged=new Map();
+  for(const trade of [...cloudRows(existing),...cloudRows(incoming)]){
     const key=tradeStorageSignature(trade);
-    if(seen.has(key)) return;
-    seen.add(key);
-    merged.push({...trade});
-  });
-  return merged;
+    if(!merged.has(key))merged.set(key,{...trade});
+  }
+  return [...merged.values()];
 }
+
 
 function canonicalTradingWeekKey(dateValue){
   const iso=parseDate(dateValue);
@@ -456,63 +462,55 @@ function canonicalTradingWeekKey(dateValue){
 
 // يصلح تلقائياً النسخ اليدوية التي حُفظت قديماً تحت نطاقات مؤقتة عند
 // تغيير حقلي «من» و«إلى»، ويعيد كل صفقة إلى أسبوع تاريخها الحقيقي.
-function repairManualWeekStorage(){
-  try{
-    const weeks=readManualWeeks();
-    const repaired={};
-    Object.entries(weeks).forEach(([oldKey,list])=>{
-      if(!Array.isArray(list)) return;
-      list.forEach(trade=>{
-        const targetKey=canonicalTradingWeekKey(trade?.date)||oldKey;
-        repaired[targetKey]=mergeTradesWithoutDuplicates(repaired[targetKey]||[],[trade]);
-      });
-    });
-    writeManualWeeks(repaired);
-  }catch(_e){}
-}
+function repairManualWeekStorage(){/* Legacy stores remain intact; canonical grouping is done during migration. */}
 
-function deleteManualTradeEverywhere(trade){
-  try{
-    const signature=tradeStorageSignature(trade);
-    const weeks=readManualWeeks();
-    Object.keys(weeks).forEach(key=>{
-      if(!Array.isArray(weeks[key])) return;
-      weeks[key]=weeks[key].filter(item=>tradeStorageSignature(item)!==signature);
-      if(!weeks[key].length) delete weeks[key];
-    });
-    writeManualWeeks(weeks);
-  }catch(_e){}
-}
+
+function deleteManualTradeEverywhere(trade){return changeUnifiedTrade(trade,null);}
+
 
 function saveImportedTradesToSelectedWeek(importedTrades){
-  const rangeKey=selectedWeekKey();
-  const ranges=readExcelRanges();
-
-  const selectedFrom=$('fromDate')?.value || currentWeekRange().from;
-  const selectedTo=$('toDate')?.value || currentWeekRange().to;
-
-  // استبدال كامل: امسح كل صفقات Excel القديمة التابعة للأسبوع المحدد
-  // من جميع مفاتيح التخزين القديمة، ثم اعتمد الملف الجديد وحده.
-  Object.keys(ranges).forEach(key=>{
-    const list=Array.isArray(ranges[key])?ranges[key]:[];
-    const kept=list.filter(trade=>{
-      const tradeDate=parseDate(trade?.date);
-      if(/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)){
-        return tradeDate<selectedFrom || tradeDate>selectedTo;
-      }
-      // الصفوف القديمة بلا تاريخ تُحذف إذا كانت محفوظة تحت نفس الأسبوع.
-      return key!==rangeKey;
-    });
-    if(kept.length) ranges[key]=kept;
-    else delete ranges[key];
-  });
-
-  // لا دمج مع النسخة القديمة إطلاقاً؛ الملف الحالي هو النسخة النهائية للأسبوع.
-  ranges[rangeKey]=mergeTradesWithoutDuplicates([],importedTrades);
-  writeExcelRanges(ranges);
-  return ranges[rangeKey];
+  const weeks=readManualWeeks();
+  const next=unifiedGroups(weeks,{[selectedWeekKey()]:importedTrades});
+  writeManualWeeks(next);
+  manualTrades=storedTradesForSelectedRange();renderManualTrades();
+  return importedTrades;
 }
 
+
+function readLegacyStore(key){try{return JSON.parse(localStorage.getItem(key)||'null')||{}}catch(_e){return {}}}
+function unifiedGroups(...stores){
+  const result={};
+  for(const store of stores){for(const [oldKey,list] of Object.entries(store||{})){
+    for(const raw of cloudRows(list)){
+      const trade={...raw}, date=parseDate(trade.date),key=canonicalTradingWeekKey(date)||oldKey;
+      // Keep undated legacy rows under their original range instead of inventing dates.
+      if(!parseStoredRangeKey(key))continue;
+      if(/^\d{4}-\d{2}-\d{2}$/.test(date))trade.date=date;
+      result[key]=mergeTradesWithoutDuplicates(result[key]||[],[trade]);
+    }
+  }}return result;
+}
+function legacyPendingGroups(){
+  const pending=readLegacyStore(LEGACY_QUEUE_KEY),stores={};
+  for(const batch of Array.isArray(pending)?pending:[])for(const change of batch.changes||[]){
+    if(!['manualWeeks','excelRanges'].includes(change.field)||!parseStoredRangeKey(change.week))continue;
+    // Do not replay old deletions during migration; keep any positive pending rows.
+    stores[change.week]=mergeTradesWithoutDuplicates(stores[change.week]||[],change.rows);
+  }
+  return unifiedGroups(stores);
+}
+function changeUnifiedTrade(original,replacement){
+  if(!cloudReady&&!localStorage.getItem(UNIFIED_READY_KEY)){showToast('انتظري اكتمال نقل العقود أول مرة');return false;}
+  const groups=readManualWeeks(),sig=original?tradeStorageSignature(original):null;
+  if(sig!==null)for(const key of Object.keys(groups)){
+    groups[key]=cloudRows(groups[key]).filter(t=>tradeStorageSignature(t)!==sig);
+    if(!groups[key].length)delete groups[key];
+  }
+  if(replacement){const key=canonicalTradingWeekKey(replacement.date)||selectedWeekKey();groups[key]=mergeTradesWithoutDuplicates(groups[key]||[],[replacement]);}
+  writeManualWeeks(groups);
+  manualTrades=storedTradesForSelectedRange();trades=manualTrades.map(t=>({...t}));importedWorkbookActive=trades.length>0;
+  return true;
+}
 function parseStoredRangeKey(key){
   const [from,to]=String(key||'').split('__');
   return /^\d{4}-\d{2}-\d{2}$/.test(from||'') && /^\d{4}-\d{2}-\d{2}$/.test(to||'')
@@ -523,7 +521,7 @@ function parseStoredRangeKey(key){
 function storedTradesForSelectedRange(){
   const selectedFrom=$('fromDate')?.value || currentWeekRange().from;
   const selectedTo=$('toDate')?.value || currentWeekRange().to;
-  const stores=[readManualWeeks(),readExcelRanges()];
+  const stores=[readManualWeeks()];
   const collected=[];
   stores.forEach(store=>{
     Object.entries(store).forEach(([key,list])=>{
@@ -558,8 +556,7 @@ function loadSelectedManualWeek(){
   // لا نحفظ هنا: تغيير «من» ثم «إلى» كان ينسخ صفقات الأسبوع السابق
   // إلى مفتاح تاريخ مؤقت قبل اكتمال اختيار النطاق الجديد.
   activeManualWeekKey=selectedWeekKey();
-  const saved=readManualWeeks()[activeManualWeekKey];
-  manualTrades=Array.isArray(saved)?saved:[];
+  manualTrades=storedTradesForSelectedRange();
   manualEditIndex=-1;
   return manualTrades;
 }
@@ -684,7 +681,8 @@ function normalizeRows(rows){
     const vals = Object.values(r);
     const pick = (aliases,index) => {
       const byName = getVal(r,aliases);
-      return byName !== '' ? byName : (vals[index] ?? '');
+      const hasHeader=Object.keys(r).some(k=>aliases.map(normalizeKey).includes(normalizeKey(k)));
+      return hasHeader ? byName : (vals[index] ?? '');
     };
 
     const date = parseDate(pick(['date','trade date','التاريخ','تاريخ','تاريخ الصفقة'],0));
@@ -895,6 +893,7 @@ function renderCharts(ordered,byDay,winCount,lossCount,stoppedCount=0,flatCount=
 
 async function handleFile(file){
   try{
+    if(!cloudReady&&!localStorage.getItem(UNIFIED_READY_KEY)){showToast('انتظري اكتمال نقل العقود أول مرة');return;}
     const ext=file.name.split('.').pop().toLowerCase();
     let normalized=[];
 
@@ -919,8 +918,7 @@ async function handleFile(file){
       return;
     }
 
-    // رفع Excel لنفس الأسبوع يستبدل جميع صفقات Excel السابقة لذلك الأسبوع.
-    // الصفقات اليدوية والأسابيع الأخرى لا تتأثر.
+    // Import appends new contracts to the same ledger; never replaces the week.
     saveImportedTradesToSelectedWeek(normalized);
     trades=storedTradesForSelectedRange().map(t=>({...t}));
     importedWorkbookActive=true;
@@ -933,7 +931,7 @@ async function handleFile(file){
     render();
     setTimeout(render,80);
     setTimeout(render,260);
-    showToast(`تم استبدال صفقات الأسبوع واعتماد ${normalized.length} صفقة من الملف الجديد`);
+    showToast(`تم دمج ${normalized.length} صفقة من الملف مع السجل الموحد دون استبدال الصفقات السابقة`);
   }catch(err){
     console.error(err);
     showToast('تعذر قراءة الملف. استخدم XLSX أو CSV بالقالب المرفق');
@@ -1651,7 +1649,7 @@ function formatArabicDate(iso){
 function updateManualWeekRange(){
   const from=$('fromDate').value || currentWeekRange().from;
   const to=$('toDate').value || currentWeekRange().to;
-  $('manualWeekRange').textContent=`الأسبوع الحالي: ${formatArabicDate(from)} إلى ${formatArabicDate(to)}`;
+  $('manualWeekRange').textContent=`الفترة المحددة: ${formatArabicDate(from)} إلى ${formatArabicDate(to)}`;
 }
 
 function renderManualTrades(){
@@ -1665,13 +1663,13 @@ function renderManualTrades(){
 }
 
 async function exportManualTradesToExcel(){
-  if(!manualTrades.length){showToast('لا توجد صفقات يدوية لتنزيلها');return}
+  if(!manualTrades.length){showToast('لا توجد صفقات لتنزيلها');return}
   if(!window.ExcelJS){showToast('تعذر تحميل منسق Excel');return}
   try{
     const workbook=new ExcelJS.Workbook();
     workbook.creator='Q Options Tracker';
     workbook.created=new Date();
-    const sheet=workbook.addWorksheet('الصفقات اليدوية',{views:[{rightToLeft:true,state:'frozen',ySplit:1}]});
+    const sheet=workbook.addWorksheet('الصفقات الموحدة',{views:[{rightToLeft:true,state:'frozen',ySplit:1}]});
     sheet.columns=[
       {header:'الشركة',key:'symbol',width:15},{header:'السترايك',key:'strike',width:13},
       {header:'سعر الشراء',key:'buy',width:15},{header:'سعر البيع',key:'sell',width:15},
@@ -1776,7 +1774,7 @@ function startManualEdit(index){
   if(!t) return;
   manualEditIndex=index;
   $('manualSymbol').value=t.symbol;
-  $('manualOption').value=t.option;
+  $('manualOption').value=String(t.option||'').toUpperCase();
   $('manualStrike').value=t.strike;
   $('manualBuy').value=t.buy;
   $('manualSell').value=t.sell;
@@ -1793,13 +1791,14 @@ $('demoBtn').addEventListener('click',openManualEntry);
 $('manualClose').addEventListener('click',closeManualEntry);
 $('manualTradeForm').addEventListener('submit',e=>{
   e.preventDefault();
+  if(!cloudReady&&!localStorage.getItem(UNIFIED_READY_KEY)){showToast('انتظري اكتمال نقل العقود أول مرة');return;}
   const buy=num($('manualBuy').value),sell=num($('manualSell').value);
-  const date=$('fromDate').value || currentWeekRange().from;
+  const original=manualEditIndex>=0?manualTrades[manualEditIndex]:null;
+  const date=original?.date || $('fromDate').value || currentWeekRange().from;
   const updatedTrade={date,symbol:$('manualSymbol').value.trim().toUpperCase(),option:$('manualOption').value,strike:$('manualStrike').value,buy,sell,profit:(sell-buy)*100,pct:buy?(sell-buy)/buy*100:0,customStatus:$('manualStatus').value.trim(),notes:$('manualNotes').value.trim()};
   const wasEditing=manualEditIndex>=0;
-  if(wasEditing) manualTrades[manualEditIndex]=updatedTrade;
-  else manualTrades.push(updatedTrade);
-  saveActiveManualWeek();
+  if(!changeUnifiedTrade(original,updatedTrade))return;
+  render();
   resetManualEditor();
   renderManualTrades();
   $('manualSymbol').focus();
@@ -1813,12 +1812,12 @@ $('manualTradesBody').addEventListener('click',e=>{
   const index=Number(del.dataset.index);
   const deletedTrade=manualTrades[index];
   if(!deletedTrade)return;
-  deleteManualTradeEverywhere(deletedTrade);
-  manualTrades=readManualWeeks()[activeManualWeekKey]||[];
+  if(!deleteManualTradeEverywhere(deletedTrade))return;
+  manualTrades=storedTradesForSelectedRange();
   if(manualEditIndex===index) resetManualEditor();
   else if(manualEditIndex>index) manualEditIndex--;
   renderManualTrades();
-  // تحديث التقرير فوراً بعد الحذف مع إبقاء صفقات Excel كما هي.
+  // تحديث التقرير فوراً بعد حذف الصفقة المختارة من السجل الموحد.
   trades=storedTradesForSelectedRange().map(t=>({...t}));
   importedWorkbookActive=trades.length>0;
   render();
@@ -1853,13 +1852,12 @@ $('fromDate').addEventListener('change',handleSelectedWeekChange);
 $('toDate').addEventListener('change',handleSelectedWeekChange);
 window.addEventListener('beforeunload',()=>{saveManualDraft()});
 
-// عند كل فتح للموقع نبدأ تلقائياً بأسبوع التداول الحالي (الاثنين–الجمعة).
-// يمكن للمستخدم بعد ذلك اختيار أي أسبوع أو شهر سابق يدوياً كالمعتاد.
-setCurrentWeekRange();
+// استعادة النطاق المختار، أو الأسبوع الحالي في أول زيارة.
+if(!restoreSelectedRange())setCurrentWeekRange();
 saveSelectedRange();
 repairManualWeekStorage();
 activeManualWeekKey=selectedWeekKey();
-manualTrades=readManualWeeks()[activeManualWeekKey]||[];
+manualTrades=storedTradesForSelectedRange();
 const initialStoredRangeTrades=storedTradesForSelectedRange();
 if(initialStoredRangeTrades.length){
   importedWorkbookActive=true;
@@ -1958,27 +1956,10 @@ function addReportExcelButton(){
 addReportExcelButton();
 
 function commitReportTradeChange(original,replacement){
-  const signature=tradeStorageSignature(original);
-  let found=false;
-  for(const [read,write] of [[readManualWeeks,writeManualWeeks],[readExcelRanges,writeExcelRanges]]){
-    const groups=read();let changed=false;
-    for(const key of Object.keys(groups)){
-      if(!Array.isArray(groups[key]))continue;
-      groups[key]=groups[key].flatMap(t=>{
-        if(tradeStorageSignature(t)!==signature)return [t];
-        changed=true;found=true;return replacement?[{...replacement}]:[];
-      });
-    }
-    if(changed)write(groups);
-  }
-  trades=trades.flatMap(t=>tradeStorageSignature(t)===signature?(replacement?[{...replacement}]:[]):[t]);
-  if(!found && replacement){
-    const groups=readExcelRanges(),key=selectedWeekKey();
-    groups[key]=mergeTradesWithoutDuplicates(groups[key]||[],[replacement]);writeExcelRanges(groups);
-  }
-  manualTrades=readManualWeeks()[activeManualWeekKey]||[];
-  renderManualTrades();render();showLivePreview();
+  if(!changeUnifiedTrade(original,replacement))return false;
+  renderManualTrades();render();showLivePreview();return true;
 }
+
 function openReportTradeEditor(trade){
   document.getElementById('reportTradeEditor')?.remove();
   const overlay=document.createElement('div');overlay.id='reportTradeEditor';
@@ -1992,7 +1973,7 @@ function openReportTradeEditor(trade){
   form.onsubmit=e=>{
     e.preventDefault();const fields=new FormData(form),buy=Number(fields.get('buy')),rawSell=String(fields.get('sell')).trim(),sell=rawSell===''?null:Number(rawSell);
     const updated={...trade,symbol:String(fields.get('symbol')).trim().toUpperCase(),strike:String(fields.get('strike')).trim(),buy,sell,date:String(fields.get('date')),option:String(fields.get('option')),customStatus:String(fields.get('status')||'').trim(),notes:String(fields.get('notes')),profit:sell===null?0:(sell-buy)*100,pct:sell===null||!buy?0:(sell-buy)/buy*100};
-    commitReportTradeChange(trade,updated);overlay.remove();showToast('تم حفظ التعديل وتحديث الأرباح');
+    if(commitReportTradeChange(trade,updated)){overlay.remove();showToast('تم حفظ التعديل وتحديث الأرباح');}
   };
 }
 $('previewContent')?.addEventListener('click',e=>{
@@ -2000,5 +1981,5 @@ $('previewContent')?.addEventListener('click',e=>{
   const signature=decodeURIComponent(button.dataset.reportEdit||button.dataset.reportDelete);
   const trade=trades.find(t=>tradeStorageSignature(t)===signature);if(!trade)return;
   if(button.hasAttribute('data-report-edit'))openReportTradeEditor(trade);
-  else if(confirm(`حذف صفقة ${trade.symbol}؟`)){commitReportTradeChange(trade,null);showToast('تم حذف الصفقة وتحديث الأرباح');}
+  else if(confirm(`حذف صفقة ${trade.symbol}؟`)&&commitReportTradeChange(trade,null)){showToast('تم حذف الصفقة وتحديث الأرباح');}
 });
